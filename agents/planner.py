@@ -159,3 +159,42 @@ class PlannerAgent(BaseAgent):
                 for s in plan.steps
             ],
         }
+
+    def _validate_plan(self, plan: Plan) -> Plan:
+        valid_agents = {"researcher", "analyst", "writer"}
+
+        cleaned_steps = []
+        seen_steps = set()
+
+        for step in plan.steps:
+            # Fix invalid agent names
+            if step.agent not in valid_agents:
+                logger.warning(f"[planner] Invalid agent '{step.agent}' → defaulting to researcher")
+                step.agent = "researcher"
+
+            # Fix invalid dependencies
+            step.depends_on = [
+                d for d in step.depends_on
+                if isinstance(d, int) and d < step.step_number
+            ]
+
+            # Ensure step_number is valid
+            if not isinstance(step.step_number, int) or step.step_number <= 0:
+                logger.warning("[planner] Invalid step number → skipping step")
+                continue
+
+            # Ensure unique step numbers
+            if step.step_number in seen_steps:
+                logger.warning(f"[planner] Duplicate step number {step.step_number} → skipped")
+                continue
+            seen_steps.add(step.step_number)
+
+            cleaned_steps.append(step)
+
+        # Keep order safe
+        cleaned_steps.sort(key=lambda x: x.step_number)
+
+        # Limit to 8 steps
+        plan.steps = cleaned_steps[:8]
+
+        return plan

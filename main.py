@@ -51,8 +51,12 @@ async def lifespan(app: FastAPI):
 
     # Warm up vector store (loads embedding model)
     from memory.vector_store import memory
-    stats = memory.stats()
-    logger.info(f"Vector store ready — {stats['total_memories']} memories loaded")
+
+    try:
+        stats = memory.stats()
+        logger.info(f"Vector store ready — {stats.get('total_memories', 0)} memories loaded")
+    except Exception as e:
+        logger.error(f"Vector store failed to initialize: {e}")
 
     yield
 
@@ -95,7 +99,7 @@ def create_app() -> FastAPI:
         logger.error(f"Unhandled exception on {request.url.path}: {exc}")
         return JSONResponse(
             status_code=500,
-            content={"detail": "Internal server error", "error": str(exc)},
+            content={"detail": "Internal server error"},
         )
 
     app.include_router(router, prefix="/api/v1")

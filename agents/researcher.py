@@ -1,18 +1,10 @@
-"""
-Researcher agent — gathers information using the search tool,
-synthesises findings, and stores them in vector memory.
-
-Upgrades vs original:
-- _extract_queries now uses an LLM call instead of naive regex splitting,
-  producing significantly better queries for complex or multi-part tasks.
-- Falls back to regex heuristics if the LLM call fails (network error, etc.)
-- Max queries raised from 3 → 4 for richer coverage
-"""
-
 from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
+from typing import List, Any
+from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -20,52 +12,66 @@ from agents.base import AgentInput, AgentOutput, BaseAgent
 from memory.vector_store import MemoryType
 from tools.search import SearchTool
 
-SYSTEM_PROMPT = """You are an expert research analyst with access to web search results.
+# ── NEW: Filtering + Quality Config ───────────────────────────────
+BLOCKED_DOMAINS = [
+    "zhihu.com",
+    "baidu.com",
+    "csdn.net",
+    "weibo.com"
+]
 
-Your role:
-1. Analyse the research task and provided search results
-2. Extract the most relevant, accurate, and up-to-date information
-3. Synthesise findings into a clear, well-structured research summary
-4. Always cite sources (URLs) for key claims
-5. Note any conflicting information or gaps in the data
-6. Be objective — do not editorialise or inject opinion
+TRUSTED_DOMAINS = [
+    ".gov",
+    ".edu",
+    "arxiv.org",
+    "ieee.org",
+    "nature.com",
+    "sciencedirect.com"
+]
 
-Format your response as:
-## Summary
-<2-4 sentence high-level overview>
+MAX_SOURCES_TO_STORE = 10
+MAX_RESULTS = 15
+
+# ── System Prompts ─────────────────────────────────────────────────────
+
+SYSTEM_PROMPT = """You are a senior investigative journalist and expert research analyst.
+
+Your Objective:
+Synthesize the provided search results into a masterful, accurate, and well-sourced report.
+
+Strict Guidelines:
+1. **Precision**: Stick strictly to the facts found in the search results. Do not hallucinate.
+2. **Citations**: Every factual claim MUST reference a source ID [1], [2], etc.
+3. **Critical Analysis**: Compare conflicting sources. Note which sources are more authoritative (e.g., .gov, .edu vs. blogs).
+4. **Structure**: Use clear markdown headers.
+5. **Currency**: Explicitly mention if the data appears outdated (older than 2 years).
+
+Required Output Format:
+## Executive Summary
+<High-level overview of the topic based on findings>
 
 ## Key Findings
-<bullet points with source citations>
+- **Insight 1**: Description with citation [1].
+- **Insight 2**: Description with citation [2].
 
-## Detailed Analysis
-<deeper dive into the most important points>
+## Comparative Analysis
+<Discuss conflicting info, consensus, or debates found in sources>
 
-## Sources
-<numbered list of URLs referenced>
+## Detailed Breakdown
+<Deep dive into specific technical or complex aspects>
 
-## Gaps & Uncertainties
-<what you couldn't find or is unclear>
+## References
+1. [Source Title](URL) - <Brief credibility note>
+2. [Source Title](URL) - <Brief credibility note>
 """
 
-_QUERY_EXTRACTION_PROMPT = """You are a search query planner.
-
-Given a research task, output a JSON array of 1–4 targeted web search queries that
-together would gather all the information needed to complete the task.
-
-Rules:
-- Each query must be short (3–8 words), specific, and independently useful
-- Do not repeat the same topic with different wording
-- Cover different aspects of the task across queries
-- Output ONLY valid JSON — a flat array of strings, no other text
-
-Example output: ["Python asyncio tutorial 2024", "asyncio vs threading performance"]
-"""
-
+# ── Agent Implementation ────────────────────────────────────────────────
 
 class ResearcherAgent(BaseAgent):
     def __init__(self) -> None:
         super().__init__()
         self._search = SearchTool()
+        self._current_year = datetime.now().year
 
     @property
     def name(self) -> str:
@@ -79,77 +85,127 @@ class ResearcherAgent(BaseAgent):
     def memory_type(self) -> MemoryType:
         return MemoryType.RESEARCH
 
-    def _build_prompt(self, inp: AgentInput) -> str:
-        search_results = inp.context.get("search_results", "")
-        ctx = self._format_context(
-            {k: v for k, v in inp.context.items() if k != "search_results"}
-        )
-        parts = [
-            f"Research task: {inp.task}",
-            ctx,
-            f"Search Results:\n{search_results}" if search_results else "",
-            "Synthesise the above into a comprehensive research report.",
-        ]
-        return "\n\n".join(p for p in parts if p)
+    # ── NEW: Cleaning ─────────────────────────────────────────────
+    def _clean_text(self, text: str) -> str:
+        text = re.sub(r"[^\x00-\x7F]+", " ", text)
+        text = re.sub(r"\s+", " ", text)
+        return text.strip()
+
+    # ── NEW: Source Scoring ──────────────────────────────────────
+    def _score_source(self, url: str) -> int:
+        domain = urlparse(url).netloc
+        if any(domain.endswith(t) for t in TRUSTED_DOMAINS):
+            return 3
+        if "medium.com" in domain:
+            return 1
+        return 2
+
+    # ── NEW: Filtering ───────────────────────────────────────────
+    def _filter_results(self, responses: List[Any]) -> List[Any]:
+        filtered = []
+        for resp in responses:
+            good_results = []
+            for res in resp.results:
+                domain = urlparse(res.url).netloc.lower()
+                if any(bad in domain for bad in BLOCKED_DOMAINS):
+                    continue
+                good_results.append(res)
+
+            if good_results:
+                resp.results = good_results
+                filtered.append(resp)
+        return filtered
 
     async def run(self, inp: AgentInput) -> AgentOutput:
-        queries = await self._extract_queries_llm(inp.task)
-        logger.info(f"[researcher] Running {len(queries)} search(es): {queries}")
 
-        responses = await self._search.multi_search(queries, max_results_each=4)
-        all_results = "\n\n".join(r.formatted for r in responses)
-        inp.context["search_results"] = all_results
+        initial_queries = await self._generate_queries(inp.task)
+        initial_queries = self._inject_temporal_bias(initial_queries)
+
+        logger.info(f"[researcher] Round 1: {len(initial_queries)} queries")
+        all_search_responses = await self._execute_searches(initial_queries)
+
+        # APPLY FILTER
+        all_search_responses = self._filter_results(all_search_responses)
+
+        findings_summary = self._summarize_search_results(all_search_responses)
+
+        needs_followup = len(all_search_responses) < 5 or self._is_sparse_findings(findings_summary)
+
+        if needs_followup:
+            logger.info("[researcher] Information gaps detected. Initiating Round 2...")
+            followup_queries = await self._generate_gap_queries(inp.task, findings_summary)
+            followup_queries = self._inject_temporal_bias(followup_queries)
+
+            round2_responses = await self._execute_searches(followup_queries)
+            round2_responses = self._filter_results(round2_responses)
+
+            all_search_responses.extend(round2_responses)
+            all_search_responses = self._deduplicate_results(all_search_responses)
+
+        #  FLATTEN + SCORE + LIMIT (WITHOUT BREAKING STRUCTURE)
+        flat_results = []
+        for resp in all_search_responses:
+            flat_results.extend(resp.results)
+
+        flat_results = sorted(flat_results, key=lambda x: self._score_source(x.url), reverse=True)
+        flat_results = flat_results[:MAX_RESULTS]
+
+        #  PRESERVE ORIGINAL STRUCTURE
+        idx = 0
+        for resp in all_search_responses:
+            new_results = []
+            for _ in resp.results:
+                if idx < len(flat_results):
+                    new_results.append(flat_results[idx])
+                    idx += 1
+            resp.results = new_results
+
+        formatted_results = self._format_search_results(all_search_responses)
+        inp.context["search_results"] = formatted_results
 
         output = await super().run(inp)
 
-        for resp in responses:
+        if output.success and output.result:
+            self._memory.add_text(
+                content=f"Research Summary for '{inp.task}':\n{output.result}",
+                memory_type=MemoryType.RESULT,
+                agent=self.name,
+                task_id=inp.task_id,
+                metadata={"sources": len(flat_results)}
+            )
+
+        #  LIMITED MEMORY STORAGE
+        count = 0
+        for resp in all_search_responses:
             for sr in resp.results:
+                if count >= MAX_SOURCES_TO_STORE:
+                    break
                 self._memory.add_text(
-                    content=f"{sr.title}: {sr.snippet}",
+                    content=f"Source: {sr.title}",
                     memory_type=MemoryType.CONTEXT,
                     agent=self.name,
                     task_id=inp.task_id,
-                    metadata={"url": sr.url, "query": resp.query},
+                    metadata={"url": sr.url}
                 )
+                count += 1
+
         return output
 
-    # ------------------------------------------------------------------
-    # Query extraction — LLM-based with regex fallback
-    # ------------------------------------------------------------------
+    def _format_search_results(self, responses: List[Any]) -> str:
+        formatted_blocks = []
+        idx_counter = 1
 
-    async def _extract_queries_llm(self, task: str) -> list[str]:
-        """
-        Use the configured LLM to generate targeted search queries.
-        Falls back to _extract_queries_regex on any error.
-        """
-        try:
-            raw = await self._complete(_QUERY_EXTRACTION_PROMPT + f"\n\nTask: {task}", max_tokens=256)
-            # Strip markdown fences if model wraps the output
-            cleaned = re.sub(r"```(?:json)?|```", "", raw).strip()
-            queries = json.loads(cleaned)
-            if isinstance(queries, list) and all(isinstance(q, str) for q in queries):
-                queries = [q.strip() for q in queries if q.strip()][:4]
-                if queries:
-                    logger.debug(f"[researcher] LLM queries: {queries}")
-                    return queries
-        except Exception as exc:
-            logger.warning(f"[researcher] LLM query extraction failed ({exc}) — using regex fallback")
+        for resp in responses:
+            for res in resp.results:
+                domain = urlparse(res.url or "").netloc.lower()
+                title = self._clean_text(res.title)
+                snippet = self._clean_text(res.snippet or "")[:300]
+                block = (
+                    f"[{idx_counter}] {title} | {domain}\n"
+                    f"URL: {res.url}\n"
+                    f"Snippet: {snippet}\n"
+                )
+                formatted_blocks.append(block)
+                idx_counter += 1
 
-        return self._extract_queries_regex(task)
-
-    def _extract_queries_regex(self, task: str) -> list[str]:
-        """
-        Fallback: simple heuristic splitting used when the LLM call fails.
-        Kept from the original implementation.
-        """
-        task_clean = re.sub(
-            r"\b(please|could you|i need|find out about|research)\b",
-            "", task, flags=re.I
-        ).strip()
-
-        if len(task_clean.split()) <= 8:
-            return [task_clean]
-
-        parts = re.split(r"\band\b|\bas well as\b|\balso\b", task_clean, flags=re.I)
-        queries = [p.strip() for p in parts if p.strip()]
-        return queries[:4] if queries else [task_clean]
+        return "\n".join(formatted_blocks)
