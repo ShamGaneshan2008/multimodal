@@ -130,7 +130,11 @@ class WriterAgent(BaseAgent):
 
         # ── Step 2: Draft ──
         prompt = self._build_prompt(inp, outline)
-        draft = await self._complete(prompt)
+        try:
+            draft = await self._complete(prompt, inp.max_tokens)
+        except Exception as e:
+            logger.error(f"[writer] LLM failed: {e}")
+            raise
 
         # ── Step 3: Critic ──
         if len(draft) > 300:
@@ -163,7 +167,7 @@ Output JSON:
 """
 
         try:
-            res = await self._complete(prompt)
+            res = await self._complete(prompt, inp.max_tokens)
             return json.dumps(json.loads(res), indent=2)
         except Exception:
             return json.dumps({
@@ -187,7 +191,7 @@ Draft:
 """
 
         try:
-            res = await self._complete(prompt)
+            res = await self._complete(prompt, inp.max_tokens)
             res = re.sub(r"```.*?```", "", res, flags=re.S).strip()
 
             review = json.loads(res)

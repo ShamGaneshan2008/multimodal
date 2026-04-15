@@ -96,6 +96,13 @@ class VectorStore:
             cls._instance = super().__new__(cls)
         return cls._instance
 
+    def stats(self) -> dict:
+        return {
+            "total_memories": len(getattr(self, "memories", [])),
+            "unique_hashes": len(getattr(self, "_hash_set", [])),
+            "embedding_model": str(getattr(self, "_model", "unknown")),
+        }
+
     def __init__(self) -> None:
         if hasattr(self, "_initialized"):
             return

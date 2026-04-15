@@ -73,6 +73,17 @@ class ResearcherAgent(BaseAgent):
         self._search = SearchTool()
         self._current_year = datetime.now().year
 
+    def _build_prompt(self, inp: AgentInput) -> str:
+        parts = [f"Task: {inp.task}"]
+
+        # Add search results if available
+        if "search_results" in inp.context:
+            parts.append("Search Results:\n" + inp.context["search_results"])
+
+        parts.append("Generate a structured research report based on the above data.")
+
+        return "\n\n".join(parts)
+
     @property
     def name(self) -> str:
         return "researcher"
